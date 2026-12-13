@@ -1,7 +1,7 @@
 use eframe::egui;
 use egui::{Color32, FontId, RichText, Stroke, Vec2};
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use crate::config::{AppConfig, InjectionMode};
 use crate::injector::SharedState;
@@ -122,16 +122,13 @@ impl MouseInjectorApp {
 
             for (tab, label) in tabs {
                 let is_selected = self.current_tab == tab;
-                let btn = egui::Button::new(
-                    RichText::new(label)
-                        .size(12.5)
-                        .strong()
-                        .color(if is_selected {
-                            Color32::WHITE
-                        } else {
-                            Color32::from_rgb(170, 180, 195)
-                        }),
-                )
+                let btn = egui::Button::new(RichText::new(label).size(12.5).strong().color(
+                    if is_selected {
+                        Color32::WHITE
+                    } else {
+                        Color32::from_rgb(170, 180, 195)
+                    },
+                ))
                 .fill(if is_selected {
                     Color32::from_rgb(45, 95, 170)
                 } else {
@@ -171,22 +168,39 @@ impl MouseInjectorApp {
                 ui.add_space(4.0);
 
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Emulator:").size(13.0).color(Color32::LIGHT_GRAY));
+                    ui.label(
+                        RichText::new("Emulator:")
+                            .size(13.0)
+                            .color(Color32::LIGHT_GRAY),
+                    );
                     if connected {
                         let text = format!("{} (PID: {})", emu_name, pid);
                         ui.colored_label(Color32::from_rgb(70, 210, 120), text);
                     } else {
-                        ui.colored_label(Color32::from_rgb(240, 180, 50), "Searching for pcsx2-qt.exe...");
+                        ui.colored_label(
+                            Color32::from_rgb(240, 180, 50),
+                            "Searching for pcsx2-qt.exe...",
+                        );
                     }
                 });
 
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Window Focus:").size(13.0).color(Color32::LIGHT_GRAY));
+                    ui.label(
+                        RichText::new("Window Focus:")
+                            .size(13.0)
+                            .color(Color32::LIGHT_GRAY),
+                    );
                     if connected {
                         if focused {
-                            ui.colored_label(Color32::from_rgb(80, 190, 255), "PCSX2 in Foreground");
+                            ui.colored_label(
+                                Color32::from_rgb(80, 190, 255),
+                                "PCSX2 in Foreground",
+                            );
                         } else {
-                            ui.colored_label(Color32::from_rgb(160, 160, 170), "Background / Unfocused");
+                            ui.colored_label(
+                                Color32::from_rgb(160, 160, 170),
+                                "Background / Unfocused",
+                            );
                         }
                     } else {
                         ui.colored_label(Color32::GRAY, "-");
@@ -194,18 +208,29 @@ impl MouseInjectorApp {
                 });
 
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Game Detected:").size(13.0).color(Color32::LIGHT_GRAY));
+                    ui.label(
+                        RichText::new("Game Detected:")
+                            .size(13.0)
+                            .color(Color32::LIGHT_GRAY),
+                    );
                     if let Some(game) = game_name {
                         ui.colored_label(Color32::from_rgb(80, 220, 140), game);
                     } else if connected {
-                        ui.colored_label(Color32::from_rgb(230, 170, 60), "Waiting for supported game in EE RAM...");
+                        ui.colored_label(
+                            Color32::from_rgb(230, 170, 60),
+                            "Waiting for supported game in EE RAM...",
+                        );
                     } else {
                         ui.colored_label(Color32::GRAY, "-");
                     }
                 });
 
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Config File:").size(13.0).color(Color32::LIGHT_GRAY));
+                    ui.label(
+                        RichText::new("Config File:")
+                            .size(13.0)
+                            .color(Color32::LIGHT_GRAY),
+                    );
                     let avail_w = ui.available_width().max(60.0);
                     ui.add_sized(
                         [avail_w, 18.0],
@@ -235,12 +260,13 @@ impl MouseInjectorApp {
 
             let btn_size = Vec2::new((ui.available_width() - 10.0) / 2.0, 36.0);
 
-            let off_btn = egui::Button::new(
-                RichText::new("OFF")
-                    .size(14.0)
-                    .strong()
-                    .color(if off_selected { Color32::WHITE } else { Color32::GRAY }),
-            )
+            let off_btn = egui::Button::new(RichText::new("OFF").size(14.0).strong().color(
+                if off_selected {
+                    Color32::WHITE
+                } else {
+                    Color32::GRAY
+                },
+            ))
             .fill(if off_selected {
                 Color32::from_rgb(180, 50, 50)
             } else {
@@ -248,12 +274,13 @@ impl MouseInjectorApp {
             })
             .min_size(btn_size);
 
-            let auto_btn = egui::Button::new(
-                RichText::new("AUTO")
-                    .size(14.0)
-                    .strong()
-                    .color(if auto_selected { Color32::BLACK } else { Color32::GRAY }),
-            )
+            let auto_btn = egui::Button::new(RichText::new("AUTO").size(14.0).strong().color(
+                if auto_selected {
+                    Color32::BLACK
+                } else {
+                    Color32::GRAY
+                },
+            ))
             .fill(if auto_selected {
                 Color32::from_rgb(60, 210, 120)
             } else {
@@ -314,7 +341,10 @@ impl MouseInjectorApp {
         ui.add_space(2.0);
 
         let mut invert = self.state.invert_pitch.load(Ordering::Relaxed);
-        if ui.checkbox(&mut invert, "Invert Vertical Look (Pitch)").changed() {
+        if ui
+            .checkbox(&mut invert, "Invert Vertical Look (Pitch)")
+            .changed()
+        {
             self.state.invert_pitch.store(invert, Ordering::Relaxed);
         }
     }
@@ -374,7 +404,7 @@ impl MouseInjectorApp {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 0.0;
                                 ui.label("via a GitHub ");
-                                ui.hyperlink_to("issue", "https://github.com/lorem/pcsx2-mouse-injector/issues");
+                                ui.hyperlink_to("issue", "https://github.com/Eszuri/pcsx2-mouse-injector/issues");
                                 ui.label(".");
                             });
                         });
@@ -481,7 +511,7 @@ impl MouseInjectorApp {
                         ui.end_row();
 
                         ui.label(RichText::new("Author:").strong());
-                        ui.add(egui::Label::new("lorem").wrap());
+                        ui.add(egui::Label::new("LievaL").wrap());
                         ui.end_row();
 
                         ui.label(RichText::new("License:").strong());
@@ -493,11 +523,19 @@ impl MouseInjectorApp {
                         ui.end_row();
 
                         ui.label(RichText::new("Repository:").strong());
-                        ui.add(egui::Label::new("https://github.com/lorem/pcsx2-mouse-injector").wrap());
+                        ui.add(
+                            egui::Label::new("https://github.com/Eszuri/pcsx2-mouse-injector")
+                                .wrap(),
+                        );
                         ui.end_row();
 
                         ui.label(RichText::new("Description:").strong());
-                        ui.add(egui::Label::new("High-performance direct camera look injector for PS2 emulation.").wrap());
+                        ui.add(
+                            egui::Label::new(
+                                "High-performance direct camera look injector for PS2 emulation.",
+                            )
+                            .wrap(),
+                        );
                         ui.end_row();
                     });
             });
