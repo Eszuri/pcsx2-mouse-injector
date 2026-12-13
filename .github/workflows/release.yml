@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release Version (e.g. v1.0.0)'
+        description: 'Release Version (e.g. v2.0.0)'
         required: false
-        default: 'v1.0.0'
+        default: 'v2.0.0'
         type: string
 
 permissions:
@@ -32,7 +32,7 @@ jobs:
             $ver = "${{ github.ref_name }}"
           }
           if ([string]::IsNullOrWhiteSpace($ver) -or $ver -eq "main") {
-            $ver = "v1.0.0"
+            $ver = "v2.0.0"
           }
           echo "VERSION=$ver" >> $env:GITHUB_ENV
 

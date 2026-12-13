@@ -1799,9 +1799,10 @@ dependencies = [
 
 [[package]]
 name = "mouse-injector-pcsx2-gui"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "eframe",
+ "pine-ipc",
  "serde",
  "serde_json",
  "windows-sys 0.59.0",
@@ -2309,6 +2310,15 @@ name = "pin-project-lite"
 version = "0.2.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
+
+[[package]]
+name = "pine-ipc"
+version = "1.0.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "57fa46cedc9b4740d7c77ea485f57a9f85c01b7b6206a49ce1fe2fab53771f91"
+dependencies = [
+ "thiserror 2.0.21",
+]
 
 [[package]]
 name = "piper"

@@ -1,15 +1,10 @@
 #![windows_subsystem = "windows"]
 
-mod app;
-mod config;
-mod games;
-mod injector;
-mod memory;
-mod raw_input;
-
-use app::MouseInjectorApp;
-use config::AppConfig;
-use injector::{spawn_injector_thread, SharedState};
+use mouse_injector_pcsx2_gui::app::MouseInjectorApp;
+use mouse_injector_pcsx2_gui::config::AppConfig;
+use mouse_injector_pcsx2_gui::injector::spawn_injector_thread;
+use mouse_injector_pcsx2_gui::logging::{app_dir, log};
+use mouse_injector_pcsx2_gui::state::SharedState;
 
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
 use windows_sys::Win32::System::Threading::CreateMutexW;
@@ -58,21 +53,7 @@ fn check_single_instance() -> Result<SingleInstanceGuard, ()> {
     Ok(SingleInstanceGuard(handle))
 }
 
-fn get_app_dir() -> std::path::PathBuf {
-    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
-        let p = std::path::PathBuf::from(local_app_data).join("PCSX2MouseInjector");
-        let _ = std::fs::create_dir_all(&p);
-        p
-    } else if let Ok(mut exe) = std::env::current_exe() {
-        exe.pop();
-        exe
-    } else {
-        std::path::PathBuf::from(".")
-    }
-}
-
 fn get_config_path() -> String {
-
     if let Ok(mut exe_dir) = std::env::current_exe() {
         exe_dir.set_file_name("mouseinjector.json");
         if exe_dir.exists() {
@@ -80,33 +61,8 @@ fn get_config_path() -> String {
         }
     }
 
-    let cfg_path = get_app_dir().join("mouseinjector.json");
+    let cfg_path = app_dir().join("mouseinjector.json");
     cfg_path.to_string_lossy().to_string()
-}
-
-use std::fs::OpenOptions;
-use std::io::Write;
-
-pub fn log(msg: &str) {
-    let log_path = get_app_dir().join("injector_run.log");
-
-    if let Ok(meta) = std::fs::metadata(&log_path)
-        && meta.len() > 512 * 1024
-    {
-        let old_log = get_app_dir().join("injector_run.old.log");
-        let _ = std::fs::rename(&log_path, &old_log);
-    }
-
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&log_path) {
-        let _ = writeln!(f, "[{}] {}", chrono_or_now(), msg);
-    }
-}
-
-fn chrono_or_now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
 }
 
 fn main() -> eframe::Result<()> {
@@ -117,12 +73,11 @@ fn main() -> eframe::Result<()> {
     let _single_instance_guard = match check_single_instance() {
         Ok(guard) => guard,
         Err(()) => {
-
             return Ok(());
         }
     };
 
-    log("main() started");
+    log("main() started (PINE edition)");
 
     let config_file = get_config_path();
     let cfg = AppConfig::load_or_default(&config_file);

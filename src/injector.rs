@@ -1,68 +1,22 @@
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
-use windows_sys::Win32::Foundation::{POINT, RECT};
 use windows_sys::Win32::Media::timeBeginPeriod;
-use windows_sys::Win32::UI::WindowsAndMessaging::{
-    ClipCursor, GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowRect,
-    GetWindowThreadProcessId, SetCursorPos, SM_CXSCREEN, SM_CYSCREEN,
-};
+
+use pine_ipc::PINEStatus;
 
 use crate::config::InjectionMode;
 use crate::games::{get_available_games, GameDriver};
-use crate::memory::Pcsx2Process;
-use crate::raw_input::{start_raw_input_listener, RawMouseAccumulator};
+use crate::logging::{log, LogThrottle};
+use crate::pine::{PineMemory, PineSession, DEFAULT_SLOT};
+use crate::platform::cursor::CursorLock;
+use crate::platform::process::{find_pcsx2_process, is_pid_focused, is_process_alive, Pcsx2Info};
+use crate::platform::raw_input::{
+    ensure_raw_input_registered, start_raw_input_listener, RawMouseAccumulator,
+};
+use crate::state::SharedState;
 
-pub struct SharedState {
-    pub mode: AtomicU32,
-    pub sensitivity: AtomicU32,
-    pub invert_pitch: AtomicBool,
-
-    pub pcsx2_connected: AtomicBool,
-    pub pcsx2_pid: AtomicU32,
-    pub pcsx2_name: RwLock<String>,
-    pub pcsx2_focused: AtomicBool,
-    pub pcsx2_paused: AtomicBool,
-    pub active_game_name: RwLock<Option<String>>,
-    pub is_injecting: AtomicBool,
-}
-
-impl SharedState {
-    pub fn new(mode: InjectionMode, sensitivity: u32, invert_pitch: bool) -> Arc<Self> {
-        let mode_val = match mode {
-            InjectionMode::Off => 0,
-            InjectionMode::Auto => 1,
-        };
-        Arc::new(Self {
-            mode: AtomicU32::new(mode_val),
-            sensitivity: AtomicU32::new(sensitivity),
-            invert_pitch: AtomicBool::new(invert_pitch),
-
-            pcsx2_connected: AtomicBool::new(false),
-            pcsx2_pid: AtomicU32::new(0),
-            pcsx2_name: RwLock::new(String::new()),
-            pcsx2_focused: AtomicBool::new(false),
-            pcsx2_paused: AtomicBool::new(false),
-            active_game_name: RwLock::new(None),
-            is_injecting: AtomicBool::new(false),
-        })
-    }
-
-    pub fn get_mode(&self) -> InjectionMode {
-        match self.mode.load(Ordering::Relaxed) {
-            1 => InjectionMode::Auto,
-            _ => InjectionMode::Off,
-        }
-    }
-
-    pub fn set_mode(&self, mode: InjectionMode) {
-        let val = match mode {
-            InjectionMode::Off => 0,
-            InjectionMode::Auto => 1,
-        };
-        self.mode.store(val, Ordering::Relaxed);
-    }
-}
+static INPUT_LOG: LogThrottle = LogThrottle::new();
 
 pub fn spawn_injector_thread(state: Arc<SharedState>) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
@@ -72,51 +26,101 @@ pub fn spawn_injector_thread(state: Arc<SharedState>) -> std::thread::JoinHandle
         start_raw_input_listener(accumulator.clone());
 
         let games: Vec<Box<dyn GameDriver>> = get_available_games();
-        let mut pcsx2: Option<Pcsx2Process> = None;
+        let mut proc: Option<Pcsx2Info> = None;
+        let mut pine: Option<PineSession> = None;
+        let mut cursor = CursorLock::new();
         let mut last_scan = Instant::now() - Duration::from_secs(5);
-        let mut last_eemem_scan = Instant::now() - Duration::from_secs(5);
+        let mut last_pine_attempt = Instant::now() - Duration::from_secs(5);
+        let mut last_status_poll = Instant::now() - Duration::from_secs(5);
+        let mut last_game_poll = Instant::now() - Duration::from_secs(5);
+        let mut emu_running = false;
+        let mut vm_active = false;
+        let mut last_serial = String::new();
         let mut active_game_idx: Option<usize> = None;
-
-        let mut lock_pos = POINT { x: 0, y: 0 };
-        let mut last_cur = POINT { x: 0, y: 0 };
-        let mut suppress_cursor_frames: u32 = 0;
         let mut was_injecting = false;
-        let mut lock_counter: u32 = 0;
 
         loop {
-            let mut proc_alive = false;
-            if let Some(ref mut proc) = pcsx2 {
-                if proc.is_still_alive() {
-                    proc_alive = true;
-                } else {
-                    pcsx2 = None;
+            if let Some(ref info) = proc {
+                if !is_process_alive(info.pid) {
+                    proc = None;
+                    pine = None;
                 }
             }
 
-            if !proc_alive {
+            if proc.is_none() {
                 state.pcsx2_connected.store(false, Ordering::Relaxed);
                 state.pcsx2_pid.store(0, Ordering::Relaxed);
                 *state.pcsx2_name.write().unwrap() = String::new();
                 state.pcsx2_focused.store(false, Ordering::Relaxed);
                 state.pcsx2_paused.store(false, Ordering::Relaxed);
+                state.pine_connected.store(false, Ordering::Relaxed);
+                *state.emu_version.write().unwrap() = String::new();
+                *state.status_message.write().unwrap() = None;
                 *state.active_game_name.write().unwrap() = None;
+                *state.unsupported_serial.write().unwrap() = None;
                 active_game_idx = None;
+                emu_running = false;
+                vm_active = false;
+
+                if was_injecting {
+                    was_injecting = false;
+                    CursorLock::release();
+                    accumulator.reset();
+                }
 
                 if last_scan.elapsed() >= Duration::from_millis(600) {
                     last_scan = Instant::now();
-                    if let Some(new_proc) = Pcsx2Process::find_and_attach() {
-                        crate::log(&format!("PCSX2 attached: {} (PID: {})", new_proc.name, new_proc.pid));
+                    if let Some(info) = find_pcsx2_process() {
+                        log(&format!("PCSX2 found: {} (PID: {})", info.name, info.pid));
                         state.pcsx2_connected.store(true, Ordering::Relaxed);
-                        state.pcsx2_pid.store(new_proc.pid, Ordering::Relaxed);
-                        *state.pcsx2_name.write().unwrap() = new_proc.name.clone();
-                        pcsx2 = Some(new_proc);
+                        state.pcsx2_pid.store(info.pid, Ordering::Relaxed);
+                        *state.pcsx2_name.write().unwrap() = info.name.clone();
+                        proc = Some(info);
+                        last_pine_attempt = Instant::now() - Duration::from_secs(5);
+                    }
+                }
+
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+
+            let info = proc.as_ref().unwrap();
+            let is_focused = is_pid_focused(info.pid);
+            state.pcsx2_focused.store(is_focused, Ordering::Relaxed);
+
+            if pine.is_none() {
+                if last_pine_attempt.elapsed() >= Duration::from_millis(800) {
+                    last_pine_attempt = Instant::now();
+                    match PineSession::connect(DEFAULT_SLOT) {
+                        Ok(mut session) => match session.version() {
+                            Ok(version) => {
+                                log(&format!(
+                                    "PINE connected on slot {} ({})",
+                                    DEFAULT_SLOT, version
+                                ));
+                                *state.emu_version.write().unwrap() = version;
+                                state.pine_connected.store(true, Ordering::Relaxed);
+                                *state.status_message.write().unwrap() = None;
+                                pine = Some(session);
+                                last_status_poll = Instant::now() - Duration::from_secs(5);
+                                last_game_poll = Instant::now() - Duration::from_secs(5);
+                            }
+                            Err(e) => {
+                                log(&format!("PINE version query failed: {:?}", e));
+                                *state.status_message.write().unwrap() =
+                                    Some(e.user_message().to_string());
+                            }
+                        },
+                        Err(e) => {
+                            *state.status_message.write().unwrap() =
+                                Some(e.user_message().to_string());
+                        }
                     }
                 }
 
                 if was_injecting {
                     was_injecting = false;
-                    unsafe { ClipCursor(std::ptr::null()) };
-                    state.is_injecting.store(false, Ordering::Relaxed);
+                    CursorLock::release();
                     accumulator.reset();
                 }
 
@@ -124,177 +128,23 @@ pub fn spawn_injector_thread(state: Arc<SharedState>) -> std::thread::JoinHandle
                 continue;
             }
 
-            let proc = pcsx2.as_mut().unwrap();
-
-            unsafe {
-                let fg = GetForegroundWindow();
-                if !fg.is_null() {
-                    let mut fg_pid = 0u32;
-                    GetWindowThreadProcessId(fg, &mut fg_pid);
-                    let my_pid = windows_sys::Win32::System::Threading::GetCurrentProcessId();
-                    if fg_pid != 0
-                        && fg_pid != proc.pid
-                        && fg_pid != my_pid
-                        && let Some(fg_name) = crate::memory::get_process_name(fg_pid)
-                        && crate::memory::is_pcsx2_exe_name(&fg_name)
-                        && let Some(new_proc) = Pcsx2Process::attach_pid(fg_pid, fg_name)
-                    {
-                        crate::log(&format!(
-                            "Switched attachment to active PCSX2 window: {} (PID: {})",
-                            new_proc.name, new_proc.pid
-                        ));
-                        state.pcsx2_pid.store(new_proc.pid, Ordering::Relaxed);
-                        *state.pcsx2_name.write().unwrap() = new_proc.name.clone();
-                        *proc = new_proc;
-                        active_game_idx = None;
-                        *state.active_game_name.write().unwrap() = None;
-                        last_eemem_scan = Instant::now() - Duration::from_secs(10);
-                    }
-                }
-            }
-
-            let is_focused = proc.is_focused();
-            let is_paused = proc.update_pause_state();
-            state.pcsx2_focused.store(is_focused, Ordering::Relaxed);
-            state.pcsx2_paused.store(is_paused, Ordering::Relaxed);
-
-            let emu_running = proc.is_emulation_running();
-            if !emu_running {
-                proc.ram_base = 0;
-                if active_game_idx.is_some() {
-                    crate::log("PCSX2 returned to game list / emulation stopped");
-                    active_game_idx = None;
-                    *state.active_game_name.write().unwrap() = None;
-                }
-            } else if proc.ram_base != 0 && !proc.is_eemem_valid() {
-                proc.ram_base = 0;
-                if active_game_idx.is_some() {
-                    crate::log("EEmem unmapped / invalidated");
-                    active_game_idx = None;
-                    *state.active_game_name.write().unwrap() = None;
-                }
-            }
-
-            if emu_running && proc.ram_base == 0 && last_eemem_scan.elapsed() >= Duration::from_millis(500) {
-                last_eemem_scan = Instant::now();
-                if proc.find_eemem_base() {
-                    crate::log(&format!("EEmem base located at 0x{:X}", proc.ram_base));
-                }
-            }
-
-            if emu_running && proc.ram_base != 0 {
-                let mem = proc.memory();
-                if let Some(idx) = active_game_idx
-                    && !games[idx].detect(&mem)
-                {
-                    crate::log("Game unloaded / changed");
-                    active_game_idx = None;
-                    *state.active_game_name.write().unwrap() = None;
-                }
-
-                if active_game_idx.is_none() {
-                    for (i, game) in games.iter().enumerate() {
-                        if game.detect(&mem) {
-                            crate::log(&format!("Game detected: {}", game.name()));
-                            active_game_idx = Some(i);
-                            *state.active_game_name.write().unwrap() = Some(game.name().to_string());
-                            break;
-                        }
-                    }
-                }
-            } else {
-                active_game_idx = None;
-                *state.active_game_name.write().unwrap() = None;
-            }
-
+            let session = pine.as_mut().unwrap();
             let mode = state.get_mode();
-            let should_inject = match mode {
-                InjectionMode::Off => false,
-                InjectionMode::Auto => is_focused && !is_paused && active_game_idx.is_some(),
-            };
+            let mut tick_status: Option<PINEStatus> = None;
+            let mut disconnect_msg: Option<String> = None;
 
-            if should_inject {
-                if !was_injecting {
-                    was_injecting = true;
-                    state.is_injecting.store(true, Ordering::Relaxed);
-                    accumulator.reset();
-                    crate::raw_input::ensure_raw_input_registered();
-                    crate::log("Injection ACTIVATED (PCSX2 in foreground and emulation active)");
-
-                    unsafe {
-                        let fg = GetForegroundWindow();
-                        let mut rect: RECT = std::mem::zeroed();
-                        if !fg.is_null() && GetWindowRect(fg, &mut rect) != 0 {
-                            lock_pos = POINT {
-                                x: (rect.left + rect.right) / 2,
-                                y: (rect.top + rect.bottom) / 2,
-                            };
-                            ClipCursor(&rect);
-                        } else {
-                            let screen_w = GetSystemMetrics(SM_CXSCREEN);
-                            let screen_h = GetSystemMetrics(SM_CYSCREEN);
-                            lock_pos = POINT {
-                                x: screen_w / 2,
-                                y: screen_h / 2,
-                            };
-                        }
-                        SetCursorPos(lock_pos.x, lock_pos.y);
-                        last_cur = lock_pos;
-                        suppress_cursor_frames = 5;
-                    }
-                }
-
-                let game_idx = active_game_idx.unwrap();
-                let game = &games[game_idx];
-                let tickrate = game.tickrate_ms();
-
-                // 1. Hardware Raw Input
+            if was_injecting
+                && mode == InjectionMode::Auto
+                && is_focused
+                && let Some(game_idx) = active_game_idx
+            {
                 let (raw_dx, raw_dy) = accumulator.take();
+                let (cur_dx, cur_dy) = cursor.delta();
 
-                // 2. Cursor position tracking (frame-to-frame delta fallback)
-                let mut cur = POINT { x: 0, y: 0 };
-                let cur_ok = unsafe { GetCursorPos(&mut cur) != 0 };
-
-                let (cur_dx, cur_dy) = if cur_ok && suppress_cursor_frames == 0 {
-                    let d_x = cur.x - last_cur.x;
-                    let d_y = cur.y - last_cur.y;
-                    // Glitch / click-warp rejection: at 1ms tickrate, no human hand can move > 35 px/ms.
-                    // Clicking or window message handling can create momentary > 40px leaps.
-                    if d_x.abs() > 35 || d_y.abs() > 35 {
-                        (0, 0)
-                    } else {
-                        (d_x, d_y)
-                    }
-                } else {
-                    (0, 0)
-                };
-
-                if suppress_cursor_frames > 0 {
-                    suppress_cursor_frames -= 1;
-                }
-                if cur_ok {
-                    last_cur = cur;
+                if cursor.ticks() % 500 == 0 {
+                    ensure_raw_input_registered();
                 }
 
-                // 3. Recenter cursor if it drifts away from center (threshold: 80 pixels)
-                // or periodically every 50 ticks to keep cursor near center of PCSX2 window
-                let drift_x = (cur.x - lock_pos.x).abs();
-                let drift_y = (cur.y - lock_pos.y).abs();
-                if drift_x > 80 || drift_y > 80 || lock_counter % 50 == 0 {
-                    unsafe {
-                        SetCursorPos(lock_pos.x, lock_pos.y);
-                    }
-                    last_cur = lock_pos;
-                    suppress_cursor_frames = 2; // suppress next 2 frames while SetCursorPos applies
-                }
-                lock_counter = lock_counter.wrapping_add(1);
-
-                // Periodic Raw Input registration refresh every 500 ticks (~500ms)
-                if lock_counter % 500 == 0 {
-                    crate::raw_input::ensure_raw_input_registered();
-                }
-
-                // 4. Select delta: prefer Raw Input if non-zero; otherwise fall back to safe frame delta
                 let (dx, dy) = if raw_dx != 0 || raw_dy != 0 {
                     (raw_dx.clamp(-500, 500), raw_dy.clamp(-350, 350))
                 } else {
@@ -302,49 +152,154 @@ pub fn spawn_injector_thread(state: Arc<SharedState>) -> std::thread::JoinHandle
                 };
 
                 if dx != 0 || dy != 0 {
-                    static LAST_INPUT_LOG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-                    let now_ms = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_millis() as u64)
-                        .unwrap_or(0);
-                    let last = LAST_INPUT_LOG.load(Ordering::Relaxed);
                     let is_flick = dx.abs() > 35 || dy.abs() > 35;
-
-                    if is_flick || now_ms.saturating_sub(last) >= 200 {
-                        LAST_INPUT_LOG.store(now_ms, Ordering::Relaxed);
-                        let src = if raw_dx != 0 || raw_dy != 0 { "raw" } else { "cursor_fallback" };
-                        crate::log(&format!(
+                    INPUT_LOG.log(is_flick, 200, || {
+                        let src = if raw_dx != 0 || raw_dy != 0 {
+                            "raw"
+                        } else {
+                            "cursor_fallback"
+                        };
+                        format!(
                             "[INPUT:{}] raw=({},{}) cur=({},{}) -> applied=({},{})",
                             src, raw_dx, raw_dy, cur_dx, cur_dy, dx, dy
-                        ));
-                    }
+                        )
+                    });
                 }
 
                 let sens = state.sensitivity.load(Ordering::Relaxed);
                 let invert = state.invert_pitch.load(Ordering::Relaxed);
 
-                let mem = proc.memory();
-                game.inject(&mem, dx, dy, sens, invert);
+                let mut mem = PineMemory::new(session);
+                games[game_idx].inject(&mut mem, dx, dy, sens, invert);
+                mem.flush();
+                tick_status = mem.status();
+                let mem_err_msg = mem.error().map(|e| e.user_message().to_string());
+                drop(mem);
+                if let Some(msg) = mem_err_msg {
+                    // A failed batch can simply mean the VM stopped.
+                    match session.status() {
+                        Ok(st) => tick_status = Some(st),
+                        Err(_) => disconnect_msg = Some(msg),
+                    }
+                }
+            }
 
-                std::thread::sleep(Duration::from_millis(tickrate.max(1)));
-            } else {
+            if tick_status.is_none() && last_status_poll.elapsed() >= Duration::from_millis(250) {
+                last_status_poll = Instant::now();
+                match session.status() {
+                    Ok(st) => tick_status = Some(st),
+                    Err(e) => disconnect_msg = Some(e.user_message().to_string()),
+                }
+            }
+
+            if let Some(st) = tick_status {
+                emu_running = matches!(st, PINEStatus::Running);
+                vm_active = matches!(st, PINEStatus::Running | PINEStatus::Paused);
+                state.pcsx2_paused.store(matches!(st, PINEStatus::Paused), Ordering::Relaxed);
+            }
+
+            if disconnect_msg.is_none()
+                && vm_active
+                && last_game_poll.elapsed() >= Duration::from_millis(500)
+            {
+                last_game_poll = Instant::now();
+                match session.game_info() {
+                    Ok(Some(serial)) => {
+                        let new_idx = games.iter().position(|g| g.detect(&serial));
+                        if new_idx != active_game_idx || serial != last_serial {
+                            active_game_idx = new_idx;
+                            *state.active_game_name.write().unwrap() =
+                                new_idx.map(|i| games[i].display_name(&serial));
+                            *state.unsupported_serial.write().unwrap() = match new_idx {
+                                Some(_) => None,
+                                None => Some(serial.clone()),
+                            };
+                            match new_idx {
+                                Some(i) => log(&format!(
+                                    "Game detected: {} (serial: {})",
+                                    games[i].name(),
+                                    serial
+                                )),
+                                None => {
+                                    log(&format!("No supported game for serial: {}", serial))
+                                }
+                            }
+                        }
+                        last_serial = serial;
+                    }
+                    Ok(None) => {
+                        if active_game_idx.is_some() {
+                            log("Game unloaded / changed");
+                            active_game_idx = None;
+                            *state.active_game_name.write().unwrap() = None;
+                        }
+                        *state.unsupported_serial.write().unwrap() = None;
+                    }
+                    Err(e) => disconnect_msg = Some(e.user_message().to_string()),
+                }
+            }
+
+            if !vm_active {
+                if active_game_idx.is_some() {
+                    log("Emulation stopped / returned to game list");
+                }
+                active_game_idx = None;
+                *state.active_game_name.write().unwrap() = None;
+                *state.unsupported_serial.write().unwrap() = None;
+            }
+
+            if let Some(msg) = disconnect_msg {
+                log(&format!("PINE session error: {}", msg));
+                pine = None;
+                state.pine_connected.store(false, Ordering::Relaxed);
+                *state.status_message.write().unwrap() = Some(msg);
+                emu_running = false;
+                vm_active = false;
+                active_game_idx = None;
+                *state.active_game_name.write().unwrap() = None;
+                *state.unsupported_serial.write().unwrap() = None;
                 if was_injecting {
                     was_injecting = false;
-                    unsafe { ClipCursor(std::ptr::null()) };
-                    state.is_injecting.store(false, Ordering::Relaxed);
+                    CursorLock::release();
                     accumulator.reset();
-                    let reason = if is_paused {
-                        "PCSX2 emulator paused"
-                    } else if !is_focused {
-                        "PCSX2 lost focus"
-                    } else if active_game_idx.is_none() {
-                        "No supported game loaded"
-                    } else {
-                        "Injection mode disabled"
-                    };
-                    crate::log(&format!("Injection DEACTIVATED ({})", reason));
                 }
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            }
 
+            let should_inject = mode == InjectionMode::Auto
+                && is_focused
+                && emu_running
+                && active_game_idx.is_some();
+
+            if should_inject && !was_injecting {
+                was_injecting = true;
+                accumulator.reset();
+                ensure_raw_input_registered();
+                log("Injection ACTIVATED (PCSX2 in foreground and emulation active)");
+                cursor.engage();
+            } else if !should_inject && was_injecting {
+                was_injecting = false;
+                CursorLock::release();
+                accumulator.reset();
+                let reason = if mode == InjectionMode::Off {
+                    "Injection mode disabled"
+                } else if !is_focused {
+                    "PCSX2 lost focus"
+                } else if state.pcsx2_paused.load(Ordering::Relaxed) {
+                    "PCSX2 emulator paused"
+                } else if !emu_running {
+                    "Emulation stopped"
+                } else {
+                    "No supported game loaded"
+                };
+                log(&format!("Injection DEACTIVATED ({})", reason));
+            }
+
+            if was_injecting {
+                let tickrate = games[active_game_idx.unwrap()].tickrate_ms();
+                std::thread::sleep(Duration::from_millis(tickrate.max(1)));
+            } else {
                 std::thread::sleep(Duration::from_millis(15));
             }
         }

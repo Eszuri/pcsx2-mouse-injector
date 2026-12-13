@@ -1,6 +1,6 @@
 use std::ffi::c_void;
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicI32, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -13,7 +13,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     TranslateMessage, MSG, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
+use crate::logging::{log, LogThrottle};
+
 static RAW_HWND: AtomicIsize = AtomicIsize::new(0);
+static ACCUMULATOR: OnceLock<Arc<RawMouseAccumulator>> = OnceLock::new();
+static RAW_COUNT: AtomicU64 = AtomicU64::new(0);
+static REG_ERR_LOG: LogThrottle = LogThrottle::new();
 
 pub struct RawMouseAccumulator {
     pub dx: AtomicI32,
@@ -41,37 +46,29 @@ impl RawMouseAccumulator {
     }
 }
 
-static ACCUMULATOR: OnceLock<Arc<RawMouseAccumulator>> = OnceLock::new();
-
 pub fn ensure_raw_input_registered() {
     let raw = RAW_HWND.load(Ordering::Relaxed);
     if raw == 0 {
         return;
     }
-    let hwnd = raw as HWND;
+    if register(raw as HWND) == 0 {
+        REG_ERR_LOG.log(false, 5000, || {
+            format!(
+                "Raw input registration failed: {}",
+                unsafe { windows_sys::Win32::Foundation::GetLastError() }
+            )
+        });
+    }
+}
+
+fn register(hwnd: HWND) -> i32 {
     let rid = RAWINPUTDEVICE {
         usUsagePage: 0x01,
         usUsage: 0x02,
         dwFlags: RIDEV_INPUTSINK,
         hwndTarget: hwnd,
     };
-    unsafe {
-        let res = RegisterRawInputDevices(&rid, 1, std::mem::size_of::<RAWINPUTDEVICE>() as u32);
-        if res == 0 {
-            static LAST_ERR_LOG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            if now.saturating_sub(LAST_ERR_LOG.load(Ordering::Relaxed)) >= 5 {
-                LAST_ERR_LOG.store(now, Ordering::Relaxed);
-                crate::log(&format!(
-                    "ensure_raw_input_registered failed: {}",
-                    windows_sys::Win32::Foundation::GetLastError()
-                ));
-            }
-        }
-    }
+    unsafe { RegisterRawInputDevices(&rid, 1, std::mem::size_of::<RAWINPUTDEVICE>() as u32) }
 }
 
 unsafe extern "system" fn raw_wnd_proc(
@@ -104,9 +101,8 @@ unsafe extern "system" fn raw_wnd_proc(
                 let raw = &*(raw_buf.bytes.as_ptr() as *const RAWINPUT);
                 if raw.header.dwType == 0 {
                     let mouse = &raw.data.mouse;
-                    let last_x = mouse.lLastX;
-                    let last_y = mouse.lLastY;
-                    // Ignore absolute coordinates (MOUSE_MOVE_ABSOLUTE = 0x01)
+                    let (last_x, last_y) = (mouse.lLastX, mouse.lLastY);
+                    // Skip absolute-coordinate devices.
                     if (mouse.usFlags & 0x01) == 0
                         && (last_x != 0 || last_y != 0)
                         && let Some(acc) = ACCUMULATOR.get()
@@ -114,10 +110,9 @@ unsafe extern "system" fn raw_wnd_proc(
                         acc.dx.fetch_add(last_x, Ordering::Relaxed);
                         acc.dy.fetch_add(last_y, Ordering::Relaxed);
 
-                        static RAW_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                         let c = RAW_COUNT.fetch_add(1, Ordering::Relaxed);
                         if c < 5 || c % 1000 == 0 {
-                            crate::log(&format!(
+                            log(&format!(
                                 "[RAW_INPUT] #{} dx={}, dy={}, flags=0x{:X}",
                                 c + 1, last_x, last_y, mouse.usFlags
                             ));
@@ -147,9 +142,9 @@ pub fn start_raw_input_listener(acc: Arc<RawMouseAccumulator>) -> std::thread::J
         wc.lpszClassName = class_name.as_ptr();
 
         let atom = RegisterClassExW(&wc);
-        crate::log(&format!("RawListener RegisterClassExW atom: {}", atom));
+        log(&format!("RawListener RegisterClassExW atom: {}", atom));
 
-        // Create top-level popup window with NULL parent (required for RIDEV_INPUTSINK)
+        // RIDEV_INPUTSINK requires a top-level window with no parent.
         let hwnd = CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             class_name.as_ptr(),
@@ -165,29 +160,24 @@ pub fn start_raw_input_listener(acc: Arc<RawMouseAccumulator>) -> std::thread::J
             null_mut(),
         );
 
-        crate::log(&format!("RawListener CreateWindowExW hwnd: {:?}", hwnd));
+        log(&format!("RawListener CreateWindowExW hwnd: {:?}", hwnd));
         if hwnd.is_null() {
-            crate::log(&format!("Failed CreateWindowExW: {}", windows_sys::Win32::Foundation::GetLastError()));
+            log(&format!(
+                "Failed CreateWindowExW: {}",
+                windows_sys::Win32::Foundation::GetLastError()
+            ));
             return;
         }
 
         RAW_HWND.store(hwnd as isize, Ordering::SeqCst);
 
-        let rid = RAWINPUTDEVICE {
-            usUsagePage: 0x01,
-            usUsage: 0x02,
-            dwFlags: RIDEV_INPUTSINK,
-            hwndTarget: hwnd,
-        };
-
-        let reg = RegisterRawInputDevices(
-            &rid,
-            1,
-            std::mem::size_of::<RAWINPUTDEVICE>() as u32,
-        );
-        crate::log(&format!("Initial RegisterRawInputDevices hwnd ({:?}): {}", hwnd, reg));
+        let reg = register(hwnd);
+        log(&format!("Initial RegisterRawInputDevices hwnd ({:?}): {}", hwnd, reg));
         if reg == 0 {
-            crate::log(&format!("Failed RegisterRawInputDevices: {}", windows_sys::Win32::Foundation::GetLastError()));
+            log(&format!(
+                "Failed RegisterRawInputDevices: {}",
+                windows_sys::Win32::Foundation::GetLastError()
+            ));
         }
 
         let mut msg: MSG = std::mem::zeroed();

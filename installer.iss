@@ -1,6 +1,6 @@
 #define MyAppName "PCSX2 Mouse Injector"
 #ifndef AppVersion
-  #define AppVersion "1.0.0"
+  #define AppVersion "2.0.0"
 #endif
 #define MyAppVersion AppVersion
 #define MyAppPublisher "Eszuri"
